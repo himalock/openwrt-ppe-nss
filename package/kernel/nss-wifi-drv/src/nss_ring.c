@@ -126,7 +126,11 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 		return false;
 
 	dev = rcu_dereference_bh(core->iface[desc->interface_num]);
-	if (!dev || end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < ETH_HLEN)
+	if (!dev) {
+		core->rx_drop_nODEV[desc->interface_num]++;
+		return false;
+	}
+	if (end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < ETH_HLEN)
 		return false;
 
 	/* The unmap uses the descriptor's own address, never one cached in the
@@ -140,6 +144,15 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 	skb_put(skb, desc->payload_len);
 	if (nss_wifili_rx_80211(desc->interface_num, dev, skb, napi))
 		return true;
+
+	/* A registered per-interface callback (the tunnel nodes) takes the raw
+	 * frame before eth_type_trans(): the firmware's tunnel exceptions are
+	 * bare IP, which the Ethernet path below would misparse.
+	 */
+	if (core->rx_cb[desc->interface_num]) {
+		core->rx_cb[desc->interface_num](dev, skb, napi);
+		return true;
+	}
 
 	skb->protocol = eth_type_trans(skb, dev);
 	if (skb->pkt_type == PACKET_MULTICAST)
@@ -326,6 +339,7 @@ int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(nss_data_send);
 
 /* Keep every line the firmware writes, not just the last ringful.
  *
@@ -779,6 +793,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 				 */
 				if (nss_redir_recv(core, desc, skb))
 					goto next;
+				if (nss_ps_recv(core, desc, skb))
+					goto next;
 				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
 						 skb_end_pointer(skb) - skb->head,
 						 nss_tx_dir(skb));
@@ -791,6 +807,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 				}
 				atomic_dec(&core->buffers_queued);
 				if (nss_redir_recv(core, desc, skb) ||
+				    nss_ps_recv(core, desc, skb) ||
 				    nss_mesh_recv(core, napi, desc, skb) ||
 				    nss_data_recv(core, napi, desc, skb))
 					goto next;

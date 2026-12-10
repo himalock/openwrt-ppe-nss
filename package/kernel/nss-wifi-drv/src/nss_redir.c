@@ -23,6 +23,7 @@
  * the core arms its ports.
  */
 
+#include <linux/atomic.h>
 #include <linux/cleanup.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
@@ -487,6 +488,245 @@ drop:
 	r->drop++;
 	dev_kfree_skb_any(skb);
 
+	return true;
+}
+
+/*
+ * [PS] packet shuttle return path (nss-tun-ipip6-drv, T3-4).
+ *
+ * The shuttle injects LAN frames into the H2N node of the pair below
+ * with NSS_H2N_FLAG_VIRTUAL_BUFFER, and the firmware routes them as if
+ * they had arrived on the paired device: through the connection engine
+ * (NAT, then the tunipip6 encap node) and out. What comes back arrives
+ * here, in the N2H poll after nss_redir_recv(): a VIRTUAL packet is one
+ * the firmware routed, and it leaves on the egress device as the frame
+ * the firmware built; any other packet is one the firmware did not
+ * route, and it goes back up the stack on the ingress device in the
+ * same buffer, so a flow the firmware declines keeps working in
+ * software instead of blackholing.
+ *
+ * The pair is one, shared by all tunnels: the injected packet's tunnel
+ * is named by the installed rule it matched, not by the pair. It is
+ * allocated here, and not in the tunnel module, because only this
+ * driver can configure a virtual-interface node (nss_redir_config)
+ * and only it sees the DMA state a returned buffer carries.
+ * Readers in NAPI take the small state under nss_ps_lock; allocation
+ * and free run in process context and sleep on the firmware round-trip,
+ * so they only take the lock to publish or withdraw the state.
+ */
+struct nss_ps {
+	int h2n;
+	int n2h;
+	struct net_device *ingress;
+	struct net_device *egress;
+	atomic64_t back;
+	atomic64_t xmit;
+	atomic64_t drop;
+};
+
+static struct nss_ps nss_ps_one = { .h2n = -1, .n2h = -1 };
+static DEFINE_SPINLOCK(nss_ps_lock);
+
+int nss_wifi_ps_pair(struct nss_core *core, const u8 *mac,
+		     struct net_device *ingress, struct net_device *egress,
+		     int *h2n, int *n2h)
+{
+	int h2n_if, n2h_if, ret;
+
+	h2n_if = nss_flow_dyn_alloc(core,
+			NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N);
+	if (h2n_if < 0)
+		return h2n_if;
+	n2h_if = nss_flow_dyn_alloc(core,
+			NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H);
+	if (n2h_if < 0) {
+		ret = n2h_if;
+		goto free_h2n;
+	}
+
+	/* The host-to-firmware node feeds the Ethernet node, where the
+	 * connection engines are; the other hands what the firmware
+	 * routes there to the host. Same shape as nss_redir_pair().
+	 */
+	ret = nss_redir_config(core, n2h_if, h2n_if, NSS_INTERFACE_N2H, mac);
+	if (ret)
+		goto free_both;
+	ret = nss_redir_config(core, h2n_if, n2h_if, NSS_INTERFACE_ETH_RX,
+			       mac);
+	if (ret)
+		goto free_both;
+
+	spin_lock_bh(&nss_ps_lock);
+	if (nss_ps_one.h2n >= 0) {
+		spin_unlock_bh(&nss_ps_lock);
+		ret = -EBUSY;
+		goto free_both;
+	}
+	dev_hold(ingress);
+	dev_hold(egress);
+	nss_ps_one.h2n = h2n_if;
+	nss_ps_one.n2h = n2h_if;
+	nss_ps_one.ingress = ingress;
+	nss_ps_one.egress = egress;
+	spin_unlock_bh(&nss_ps_lock);
+
+	*h2n = h2n_if;
+	*n2h = n2h_if;
+	return 0;
+
+free_both:
+	nss_flow_dyn_free(core, NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H,
+			  n2h_if);
+free_h2n:
+	nss_flow_dyn_free(core, NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N,
+			  h2n_if);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nss_wifi_ps_pair);
+
+void nss_wifi_ps_unpair(struct nss_core *core, int h2n, int n2h)
+{
+	struct net_device *ingress, *egress;
+
+	spin_lock_bh(&nss_ps_lock);
+	if (nss_ps_one.h2n != h2n || nss_ps_one.n2h != n2h) {
+		spin_unlock_bh(&nss_ps_lock);
+		return;
+	}
+	ingress = nss_ps_one.ingress;
+	egress = nss_ps_one.egress;
+	nss_ps_one.h2n = -1;
+	nss_ps_one.n2h = -1;
+	nss_ps_one.ingress = NULL;
+	nss_ps_one.egress = NULL;
+	spin_unlock_bh(&nss_ps_lock);
+
+	/* Drain any NAPI run that already holds the devices. */
+	synchronize_net();
+	if (ingress)
+		dev_put(ingress);
+	if (egress)
+		dev_put(egress);
+
+	if (core && core->running) {
+		nss_flow_dyn_free(core,
+				  NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N,
+				  h2n);
+		nss_flow_dyn_free(core,
+				  NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H,
+				  n2h);
+	}
+}
+EXPORT_SYMBOL_GPL(nss_wifi_ps_unpair);
+
+void nss_wifi_ps_stats(u64 *back, u64 *xmit, u64 *drop)
+{
+	*back = atomic64_read(&nss_ps_one.back);
+	*xmit = atomic64_read(&nss_ps_one.xmit);
+	*drop = atomic64_read(&nss_ps_one.drop);
+}
+EXPORT_SYMBOL_GPL(nss_wifi_ps_stats);
+
+/* A packet the firmware routed for the shuttle's pair, to be sent out
+ * of the egress device, or one it did not route, to go up the stack on
+ * the ingress device. Either may be in a lent buffer or in one the host
+ * sent; the descriptor says where the packet is. Mirrors
+ * nss_redir_recv(), except the pair belongs to the tunnel module and
+ * the two directions land on two different devices.
+ */
+bool nss_ps_recv(struct nss_core *core, const struct n2h_descriptor *desc,
+		 struct sk_buff *skb)
+{
+	bool tx = NSS_SKB_CB(skb)->tx;
+	u32 end = (u32)desc->payload_offs + desc->payload_len;
+	struct net_device *ingress, *egress;
+	__be16 proto;
+	u32 size;
+	int h2n, n2h;
+
+	if (desc->buffer_type != NSS_N2H_BUFFER_PACKET &&
+	    desc->buffer_type != NSS_N2H_BUFFER_PACKET_VIRTUAL)
+		return false;
+
+	if (tx && !NSS_SKB_CB(skb)->bidir)
+		return false;
+
+	spin_lock_bh(&nss_ps_lock);
+	h2n = nss_ps_one.h2n;
+	n2h = nss_ps_one.n2h;
+	ingress = nss_ps_one.ingress;
+	egress = nss_ps_one.egress;
+	spin_unlock_bh(&nss_ps_lock);
+
+	if (h2n < 0 || (desc->interface_num != (u32)h2n &&
+			desc->interface_num != (u32)n2h))
+		return false;
+
+	if (tx) {
+		size = skb_end_pointer(skb) - skb->head;
+		dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma, size,
+				 DMA_BIDIRECTIONAL);
+	} else {
+		size = NSS_EMPTY_BUFFER_ALLOC;
+		dma_unmap_single(core->dev, desc->buffer, size,
+				 DMA_FROM_DEVICE);
+	}
+
+	if (end > size || skb_is_nonlinear(skb))
+		goto drop;
+
+	skb->data = skb->head + desc->payload_offs;
+	skb->len = desc->payload_len;
+	skb_set_tail_pointer(skb, skb->len);
+
+	/* A frame the firmware built keeps its header; a returned one is
+	 * the frame the host sent, Ethernet already.
+	 */
+	proto = nss_redir_proto(skb, ETH_HLEN);
+	if (proto && ((struct ethhdr *)skb->data)->h_proto != proto)
+		proto = 0;
+	if (!proto)
+		goto drop;
+
+	memset(skb->cb, 0, sizeof(skb->cb));
+	skb->ip_summed = CHECKSUM_NONE;
+	skb_reset_mac_header(skb);
+	skb->mac_len = ETH_HLEN;
+	skb_set_network_header(skb, skb->mac_len);
+	skb->protocol = proto;
+
+	if (desc->buffer_type == NSS_N2H_BUFFER_PACKET_VIRTUAL) {
+		if (!egress)
+			goto drop;
+		atomic64_inc(&nss_ps_one.xmit);
+		skb->dev = egress;
+		dev_queue_xmit(skb);
+		return true;
+	}
+
+	/* Unrouted: back up the stack on the ingress device, exactly as
+	 * nss_redir_recv() returns one. tc_skip_classify tells the
+	 * shuttle's own ingress hook (same device, re-run by
+	 * nf_hook_ingress() below) that this packet has already been
+	 * offered to the firmware once.
+	 */
+	if (!ingress)
+		goto drop;
+	nf_reset_ct(skb);
+	skb_dst_drop(skb);
+	skb->dev = ingress;
+	skb->protocol = eth_type_trans(skb, ingress);
+	skb_reset_network_header(skb);
+	skb->skb_iif = ingress->ifindex;
+	skb->tc_skip_classify = 1;
+	atomic64_inc(&nss_ps_one.back);
+	if (nf_hook_ingress(skb) >= 0)
+		netif_receive_skb_core(skb);
+	return true;
+
+drop:
+	atomic64_inc(&nss_ps_one.drop);
+	dev_kfree_skb_any(skb);
 	return true;
 }
 

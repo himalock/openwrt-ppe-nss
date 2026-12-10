@@ -1,0 +1,106 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Transport a separate NSS tunnel module (nss-tun-ipip6-drv) uses to reach the
+ * firmware through nss-wifi-drv, the one host driver that owns the core, its
+ * rings and its message transport. nss-wifi-drv keeps the Wi-Fi data plane;
+ * this is the thin slice it publishes so a tunnel can build its nodes and
+ * rules without reaching into the driver.
+ *
+ * Take the core with nss_wifi_core_get() and re-read it per use: it is cleared
+ * before the core goes away, so a caller never holds a pointer across removal.
+ * The message ABI (nss_cmn_msg, the tunipip6 create payload, the interface
+ * types) lives in nss_fw.h, fixed by the firmware.
+ */
+#ifndef __NSS_TRANSPORT_H
+#define __NSS_TRANSPORT_H
+
+#include <linux/types.h>
+#include "nss_fw.h"
+
+struct nss_core;
+struct sk_buff;
+struct net_device;
+struct napi_struct;
+
+/* The one NSS core this driver runs, or NULL once it is gone. */
+struct nss_core *nss_wifi_core_get(void);
+
+/* The core's device, for a module that must DMA to the firmware (the
+ * connection-engine tables). NULL once the core is gone.
+ */
+struct device *nss_wifi_dev_get(void);
+
+/* Send a message to the firmware and wait for its answer. */
+int nss_msg_send(struct nss_core *core, void *msg, size_t len);
+int nss_msg_send_quiet(struct nss_core *core, void *msg, size_t len);
+
+/* Allocate or free a dynamic firmware node of a given interface type. */
+int nss_flow_dyn_alloc(struct nss_core *core, u32 type);
+void nss_flow_dyn_free(struct nss_core *core, u32 type, int if_num);
+
+/* Bind a firmware node's interface number to a host netdev so frames the
+ * firmware delivers for that node reach the stack through nss_data_recv()
+ * instead of being dropped for want of a device. The tunnel decapsulates a
+ * packet and, finding no inner connection entry, hands the exception back on
+ * the inner node's interface number; without a binding here those exceptions
+ * (the downlink of every not-yet-offloaded flow) are silently discarded and
+ * the flow never establishes. The vendor driver does the equivalent in
+ * nss_core_register_subsys_dp(); the mesh nodes are bound the same way.
+ * Unregister before freeing the node.
+ */
+void nss_flow_reg_iface(struct nss_core *core, u32 if_num, struct net_device *dev);
+void nss_flow_unreg_iface(struct nss_core *core, u32 if_num);
+
+/* Register a per-interface RX callback. When one is set for an interface
+ * number, nss_data_recv() hands the firmware's frame to it raw (before
+ * eth_type_trans()) instead of the generic Ethernet delivery. The tunnel
+ * module uses this for its node interfaces: the firmware's decapsulation
+ * exceptions are bare IP, which the Ethernet delivery path would misparse
+ * and drop (the downlink black hole). NULL restores the generic path.
+ */
+void nss_flow_reg_rx_cb(struct nss_core *core, u32 if_num,
+			void (*cb)(struct net_device *, struct sk_buff *,
+				     struct napi_struct *));
+
+/* Hand a frame down to the firmware to place, on the data ring rather
+ * than the command one, addressed to the firmware node in @if_num.
+ * nss_data_send() owns the skb once it returns 0; on any error the
+ * caller still owns it. See nss_ring.c for the buffer rules (one
+ * descriptor, linearised, word-aligned, DMA-mapped both ways when
+ * the virtual flag is set).
+ */
+int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
+		  u16 flags);
+
+/* A frame handed to a host-side node, to be routed as if it had arrived
+ * on that node's device. Same value as nss_drv.h's
+ * NSS_H2N_FLAG_VIRTUAL_BUFFER.
+ */
+#define NSS_H2N_FLAG_VIRTUAL_BUFFER	0x2000
+
+/* The packet shuttle's (nss-tun-ipip6-drv) redirect pair.
+ *
+ * nss_wifi_ps_pair() allocates a GENERIC_REDIR_H2N/N2H node pair and
+ * configures it exactly like nss_redir_pair(): the H2N node feeds the
+ * Ethernet node, where the connection engines are, and the N2H node
+ * hands what the firmware routes there back to the host. The pair has
+ * no device of its own in this driver: @ingress is the device whose
+ * packets the shuttle injects (its MAC names the pair to the firmware),
+ * @egress the device the firmware's routed packets leave on. Both are
+ * held until nss_wifi_ps_unpair(). Only one pair exists at a time;
+ * a second allocation fails with -EBUSY.
+ *
+ * Packets the firmware hands back for the pair are delivered by
+ * nss_ps_recv() (nss_ring.c calls it after nss_redir_recv()): a
+ * VIRTUAL one is dev_queue_xmit()ed on @egress, an unrouted one goes
+ * back up the stack on @ingress. nss_wifi_ps_stats() reads those
+ * counters. nss_wifi_ps_unpair() frees the nodes only while the core
+ * is still running; a dead core's nodes die with it.
+ */
+int nss_wifi_ps_pair(struct nss_core *core, const u8 *mac,
+		     struct net_device *ingress, struct net_device *egress,
+		     int *h2n, int *n2h);
+void nss_wifi_ps_unpair(struct nss_core *core, int h2n, int n2h);
+void nss_wifi_ps_stats(u64 *back, u64 *xmit, u64 *drop);
+
+#endif /* __NSS_TRANSPORT_H */

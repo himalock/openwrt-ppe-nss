@@ -360,6 +360,9 @@ struct nss_fw_line {
 	bool mesh;
 };
 
+typedef void (*nss_rx_cb_t)(struct net_device *dev, struct sk_buff *skb,
+			    struct napi_struct *napi);
+
 struct nss_core {
 	struct device *dev;
 	const struct nss_soc *soc;
@@ -427,6 +430,8 @@ struct nss_core {
 	struct nss_msg msg;
 	struct net_device __rcu *iface[NSS_INTERFACE_MAX];
 	u64 rx_iface[NSS_INTERFACE_MAX];
+	u64 rx_drop_nODEV[NSS_INTERFACE_MAX];
+	nss_rx_cb_t rx_cb[NSS_INTERFACE_MAX];
 	struct nss_msg_seen seen[NSS_MSG_SEEN_MAX];
 	struct nss_ext_seen ext[4];
 	u8 ext_seen;
@@ -569,6 +574,8 @@ void nss_flow_exit(void);
 bool nss_redir_bound(int ifindex);
 bool nss_redir_recv(struct nss_core *core, const struct n2h_descriptor *desc,
 		    struct sk_buff *skb);
+bool nss_ps_recv(struct nss_core *core, const struct n2h_descriptor *desc,
+		 struct sk_buff *skb);
 void nss_redir_bind(struct nss_core *core);
 void nss_redir_arm(struct nss_core *core);
 void nss_redir_halt(struct nss_core *core);
