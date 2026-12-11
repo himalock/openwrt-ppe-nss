@@ -34,6 +34,14 @@ struct device *nss_wifi_dev_get(void);
 int nss_msg_send(struct nss_core *core, void *msg, size_t len);
 int nss_msg_send_quiet(struct nss_core *core, void *msg, size_t len);
 
+/* Send @len bytes of request and read @room bytes of answer back into the
+ * same buffer. The two differ for a request whose reply carries an array
+ * sized by the buffer, like the connection-engine statistics sweep (the
+ * CONN_STATS_SYNC_MANY walk reads a page of connection records into a
+ * buffer far larger than the eight-byte index/size request).
+ */
+int nss_msg_transact(struct nss_core *core, void *msg, size_t len, size_t room);
+
 /* Allocate or free a dynamic firmware node of a given interface type. */
 int nss_flow_dyn_alloc(struct nss_core *core, u32 type);
 void nss_flow_dyn_free(struct nss_core *core, u32 type, int if_num);

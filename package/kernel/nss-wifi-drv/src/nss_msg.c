@@ -226,6 +226,7 @@ int nss_msg_transact(struct nss_core *core, void *msg, size_t len, size_t room)
 {
 	return nss_msg_xact(core, msg, len, room, false);
 }
+EXPORT_SYMBOL_GPL(nss_msg_transact);
 
 int nss_msg_send(struct nss_core *core, void *msg, size_t len)
 {
