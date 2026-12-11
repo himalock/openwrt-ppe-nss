@@ -1,0 +1,58 @@
+From: himalock <dev.clef@gmail.com>
+Date: Sat, 12 Dec 2026 23:10:00 +0900
+Subject: [PATCH] netfilter: flowtable: take the dst cookie from the cached
+ dst
+
+The flowtable GC tears down IPv4-in-IPv6 (ipip6/DS-Lite/MAP-E carrier)
+hardware-offloaded flows seconds after they are installed. Counter
+instrumentation on a WXR-5950AX12 board put 100.0% of the
+ORIGINAL-direction nf_flow_dst_valid() failures in the
+nf_flow_dst_check() leg (+3,080 and +3,794 stale outcomes in two churn
+windows); the bridge FDB check never failed (0).
+
+For a flow that rides a tunnel, nft_dev_forward_path() replaces the
+tuple's route with the tunnel's outer dst. For IPv4 inside IPv6 that
+cached dst is an IPv6 route, while flow_offload_dst_cookie() keys the
+cookie on the tuple's l3proto and stores 0 for it. Every GC validation
+therefore enters ip6_dst_check() -> rt6_check(), which compares the
+fib6 node's serial number against the stored 0 and fails whenever that
+serial is non-zero. The route generation never enters into it: kprobes
+on the board show rt_cache_flush() is never called, and the cookie the
+GC presents is always 0. The flow dies in its first GC round, seconds
+after it was installed, and the hardware ruleset churns with it.
+
+Derive the cookie from the cached dst instead of the tuple. An IPv6 dst
+keeps the rt6_get_cookie() value that rt6_check() compares against, so
+the validation stays in force: a change of the outer route moves the
+fib6 serial number and still tears the flow down for re-resolution. An
+IPv4 dst needs no cookie -- ipv4_dst_check() does not read it -- and
+the symmetric IPv6-in-IPv4 case (an IPv6 tuple whose cached dst is an
+IPv4 route) no longer reads the cookie from a route of the wrong
+family.
+
+Tested on a WXR-5950AX12 (kernel 7.3.8, NSS FW 11.4, image IMAGE-TBD):
+TESTED-TBD.
+
+Signed-off-by: himalock <dev.clef@gmail.com>
+---
+ net/netfilter/nf_flow_table_core.c | 9 +++++++--
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -78,7 +78,14 @@
+ 
+ static u32 flow_offload_dst_cookie(struct flow_offload_tuple *flow_tuple)
+ {
+-	if (flow_tuple->l3proto == NFPROTO_IPV6)
++	/* nft_dev_forward_path() caches the tunnel's outer dst for a tuple
++	 * riding it, which can be of the other family: an IPv4 tuple inside
++	 * an ipip6 tunnel carries the outer IPv6 route. Key the cookie on the
++	 * cached dst, not on the tuple's l3proto, or such a flow stores 0 and
++	 * every GC validation fails the fib6 serial-number comparison of
++	 * ip6_dst_check() -> rt6_check(). IPv4 dsts never consult the cookie.
++	 */
++	if (flow_tuple->dst_cache->ops->family == AF_INET6)
+ 		return rt6_get_cookie(dst_rt6_info(flow_tuple->dst_cache));
+ 
+ 	return 0;
