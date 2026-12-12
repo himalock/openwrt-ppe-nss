@@ -86,6 +86,16 @@ builds the exact release images.
 `ppe-nss` is rebased often. Update with
 `git fetch origin && git reset --hard origin/ppe-nss`, not `git pull`.
 
+## AI disclosure
+
+The work on the `nss-tun-ipip6` branch was developed with the
+assistance of an AI coding agent working under the direction of
+[@himalock](https://github.com/himalock): the agent drafts the kernel
+patches and the driver code and runs the builds and measurements,
+while himalock reviews and corrects every change, sets the direction
+and tests each revision on the WXR-5950AX12 before it is kept. The
+`ppe-nss` base is Julius's own work on top of upstream OpenWrt.
+
 ## Acknowledgements
 
 - [Christian Marangi (Ansuel)](https://github.com/Ansuel) for the upstream
