@@ -48,6 +48,7 @@ has the throughput and router CPU of every flow class measured on the AX3600.
 | Branch | Contents |
 |---|---|
 | `ppe-nss` | The default. [openwrt/openwrt](https://github.com/openwrt/openwrt) `main`, which carries the PPE flowtable, tc and switchdev offload since [openwrt/openwrt#24806](https://github.com/openwrt/openwrt/pull/24806), plus the NSS Wi-Fi series. |
+| `nss-tun-ipip6` | Hardware offload of IPv4-in-IPv6 tunnels (ipip6, and the DS-Lite / MAP-E carriers) on top of `ppe-nss`. The `nss-tun_ipip6-drv` package plus kernel flowtable and ip6_tunnel patches let the firmware carry the tunneled IPv4 at line rate; a connection-engine walk observes the firmware CE table and retires stale rules. Tested on the WXR-5950AX12. |
 | `nss-edma-rework` | Archived. The vendor NSS stack (qca-nss-drv, ECM, NSS qdiscs). Final state: tag `archive/nss-edma-rework-final`. |
 
 The NSS Wi-Fi series on `ppe-nss` adds the NSS device tree nodes, the
