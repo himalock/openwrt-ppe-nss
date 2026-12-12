@@ -52,6 +52,7 @@
 #include <net/pkt_cls.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_flow_table.h>
+#include "nss_tun_ipip6.h"
 
 #define NSS_TUNIPIP6_FMR_MAX		255
 
@@ -116,18 +117,8 @@ module_param_named(ce_init, nss_tun_ce_init_enable, int, 0444);
 MODULE_PARM_DESC(ce_init, "configure the firmware connection tables at load (1; 0 skips — FW default tables are already configured)");
 
 /* One firmware node pair per tunnel device, kept so NETDEV_DOWN can free it. */
-struct nss_tun {
-	struct list_head list;
-	struct net_device *dev;
-	int ifindex;
-	int inner;
-	int outer;
-	struct in6_addr local;	/* tunnel local (B4) v6 — offer matching */
-	struct in6_addr remote;	/* tunnel remote (AFTR) v6 */
-};
-
-static DEFINE_MUTEX(nss_tun_lock);
-static LIST_HEAD(nss_tun_list);
+DEFINE_MUTEX(nss_tun_lock);
+LIST_HEAD(nss_tun_list);
 
 static struct nss_tun *nss_tun_find(struct net_device *dev)
 {
@@ -693,40 +684,12 @@ static void nss_tun_inq_do(struct nss_core *core)
 
 #define NSS_TUN_VLAN_NONE			0xfff /* nss_flow.c NSS_FLOW_VLAN_NONE; not exported */
 
-struct nss_tun_dir {
-	bool seen;
-	int ifnum;
-	u32 mtu;
-	u8 mac[ETH_ALEN];
-};
-
-struct nss_tun_rule {
-	struct list_head list;
-	struct hlist_node hnode;	/* [CE] tuple hash index (nss_tun_rule_hash) */
-	u32 gen;			/* [CE] creation generation (stale-FLUSH guard) */
-	struct nf_conn *ct;		/* key: one entry per connection */
-	struct flow_offload *flow;	/* DESTROY lookup when flow->ct is NULL */
-	int tun_ifindex;		/* the managed tunnel carrying it */
-	int inner;			/* that tunnel's inner node ifnum */
-	struct nss_tun_dir dir[FLOW_OFFLOAD_DIR_MAX];
-	u8 seen;			/* BIT(dir) per direction seen */
-	u8 protocol;
-	u32 priority;
-	bool installed;
-	bool fw_gone;			/* [CE] firmware dropped the entry (walk saw FLUSH/EVICT) */
-	unsigned long lastused;		/* [CE] jiffies of the last connection-engine walk touch */
-	u32 rx_pkts, tx_pkts;		/* [CE] packets the firmware carried for this rule */
-	u64 rx_bytes, tx_bytes;		/* [CE] bytes the firmware carried for this rule */
-	struct nss_ipv4_5tuple tuple;	/* stored at create; destroy reuses it */
-};
-
-static LIST_HEAD(nss_tun_rules);
+LIST_HEAD(nss_tun_rules);
 /* [CE] Rules are indexed by their 5-tuple so the connection-engine walk
  * finds a rule without scanning the list (one bucket per hash).
  */
-#define NSS_TUN_RULE_HASH_BITS	10
-static struct hlist_head nss_tun_rule_hash[1 << NSS_TUN_RULE_HASH_BITS];
-static u32 nss_tun_rule_gen;
+struct hlist_head nss_tun_rule_hash[1 << NSS_TUN_RULE_HASH_BITS];
+u32 nss_tun_rule_gen;
 static DEFINE_MUTEX(nss_tun_rule_lock);
 static u32 nss_tun_rule_pushed, nss_tun_rule_failed;
 
@@ -1326,29 +1289,10 @@ static void nss_tun_rules_withdraw_all(void)
  * knob OFF must always be enough to get software DL back).
  */
 
-enum nss_tun_outer_state {
-	NSS_TUN_OUTER_OFF = 0,	/* knob off, or withdrawn */
-	NSS_TUN_OUTER_PENDING,	/* knob on, preconditions not yet met */
-	NSS_TUN_OUTER_SENT,	/* create sent and the firmware accepted it */
-};
-
-struct nss_tun_outer_rec {
-	struct list_head list;
-	int tun_ifindex;
-	int outer;		/* outer node ifnum, as created */
-	int wan_ifnum;		/* egress port ifnum, as created */
-	int br_ifnum;		/* bridge node ifnum for the return nexthop, -1 */
-	u8 state;
-	u32 fw_error;		/* cm.error of the last refused create */
-	struct nss_ipv6_5tuple tuple;	/* stored at create; destroy reuses it */
-	u32 creates, destroys;
-	u32 skip_nodst, skip_noegress, skip_notun, skip_fw;
-};
-
 /* One record per tunnel that has been attempted, guarded by
  * nss_tun_rule_lock like the rule table it shadows.
  */
-static LIST_HEAD(nss_tun_outer_recs);
+LIST_HEAD(nss_tun_outer_recs);
 
 static const char *const nss_tun_outer_state_name[] = {
 	[NSS_TUN_OUTER_OFF]	= "off",
@@ -1360,12 +1304,6 @@ static const char *const nss_tun_outer_state_name[] = {
  * device reference is held so the caller can resolve routes against it
  * after the lock is dropped; the caller dev_put()s it.
  */
-struct nss_tun_snap {
-	struct net_device *dev;
-	int inner, outer;
-	struct in6_addr local, remote;
-};
-
 static int nss_tun_snapshot(int ifindex, struct nss_tun_snap *s)
 {
 	struct nss_tun *t;
